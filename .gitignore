@@ -1,0 +1,55 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+.venv/
+*.egg-info/
+dist/
+build/
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb_checkpoints
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Data files (large)
+*.bag
+*.pth
+*.pt
+*.onnx
+*.weights
+*.h5
+
+# Video files
+*.mp4
+*.avi
+*.mov
+
+# Generated images (optional - remove if you want to track them)
+# *.png
+
+# Logs
+*.log
+*.out
+
+# CSV data (generated)
+Robotics_sensor/csv/
+
+# Model files
+hand_landmarker.task
+
+# Kiro
+.kiro/
