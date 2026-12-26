@@ -1,23 +1,43 @@
-# Extended Kalman Filter (EKF) for GPS/IMU Sensor Fusion
+# Extended Kalman Filter (EKF) for GPS, IMU and Wheel-Speed Fusion
 
-This project implements an Extended Kalman Filter to fuse GPS and IMU sensor data for accurate vehicle pose estimation. The EKF combines noisy GPS position measurements with high-frequency IMU data to produce smooth, accurate trajectory estimates.
+This project estimates where a car is, which way it points and how fast it drives. An Extended Kalman Filter combines three sensors:
+
+- **IMU** (about 200 Hz): yaw rate and forward acceleration, used to predict the motion.
+- **GPS** (about 10 Hz): position, used to correct the drift of the prediction.
+- **Wheel speed** (50 Hz): keeps the speed right, also when GPS is missing, and shows when a GPS fix can't be true.
+
+The data is a 51-minute recording of a real drive. GPS is missing for 22% of the time after the first fix, including one gap of 462 seconds.
+
+[REPORT.md](Robotics_sensor/REPORT.md) has more detail on the data, the design choices and the results.
 
 ## Results
+
+The same recording, with and without wheel speed:
+
+| | GPS + IMU | GPS + IMU + wheel speed |
+|---|---|---|
+| Estimated speed range | -17.7 to 175.0 m/s | -0.1 to 20.7 m/s |
+| Distance to the first good fix after the 462 s gap | 1,277 m | 151 m |
+| Median distance to the car's own GPS, while GPS is available | 3.80 m | 3.57 m |
+
+Wheel speed matters most when GPS is missing. Without it, small errors in the acceleration add up until the speed is impossible. With it, the filter was 151 m off after driving about 2.8 km without GPS.
+
+The car's own GPS is a second receiver in the car. It is a useful comparison but not an exact one: it has errors of its own, so the small difference in the last row doesn't show that one version is more accurate.
 
 ### Trajectory Comparison
 ![EKF Analysis](Robotics_sensor/EKF_analysis_1.png)
 
-The EKF (red) provides smoother trajectory estimates compared to raw GPS (green dots) and significantly outperforms dead reckoning (black) which drifts over time.
+The EKF (red) follows the GPS fixes (green) and continues through the outages (shaded). Dead reckoning (black) uses the IMU and wheel speed but no GPS, so it drifts. The reference (yellow) is the car's own GPS. The green points away from the track are false fixes, which the filter rejects.
 
 ### IMU Data Analysis
 ![IMU Analysis](Robotics_sensor/EKF_analysis_2_IMU.png)
 
-Raw IMU accelerations and angular velocities after bias removal and filtering.
+Top: raw IMU signals. Bottom: forward acceleration and yaw rate after subtracting the estimated biases, with the detected standstills.
 
 ### Error Analysis
 ![Error Analysis](Robotics_sensor/EKF_analysis_3_errors.png)
 
-Position error comparison showing EKF's improvement over pure dead reckoning.
+Distance to the car's own GPS over time, on a log scale. The error grows during the outages and drops again once GPS returns.
 
 ---
 
@@ -25,216 +45,190 @@ Position error comparison showing EKF's improvement over pure dead reckoning.
 
 ### State Vector
 
-The EKF tracks a 4-dimensional state vector:
+The EKF tracks six values:
 
 ```
-x = [x, y, θ, v]ᵀ
+x = [E, N, θ, v, b_g, b_a]ᵀ
 ```
 
 Where:
-- `x, y` - Position in UTM coordinates (meters)
-- `θ` - Yaw angle (radians)
+- `E, N` - East and north position in meters, measured from the first GPS fix
+- `θ` - Yaw angle in radians, 0 = east, counterclockwise
 - `v` - Forward velocity (m/s)
+- `b_g` - Gyro bias (rad/s)
+- `b_a` - Accelerometer bias (m/s²)
 
 ### Motion Model (Prediction Step)
 
-The vehicle follows a constant velocity motion model:
+The inputs are the yaw rate `ω` and the forward acceleration `a` from the IMU:
 
 ```
-x_{k+1} = x_k + v_k · cos(θ_k) · Δt
-y_{k+1} = y_k + v_k · sin(θ_k) · Δt
-θ_{k+1} = θ_k + ω_k · Δt
-v_{k+1} = v_k
+E_{k+1}   = E_k + v_k · cos(θ_k) · Δt
+N_{k+1}   = N_k + v_k · sin(θ_k) · Δt
+θ_{k+1}   = θ_k + (ω - b_g) · Δt
+v_{k+1}   = v_k + (a - b_a) · Δt
+b_g, b_a    stay the same
 ```
+
+`Δt` is the real time between two IMU samples.
 
 **State Transition Matrix (Jacobian):**
 
 ```
-        ┌                                          ┐
-        │ 1   0   -v·Δt·sin(θ)    Δt·cos(θ)       │
-F_k =   │ 0   1    v·Δt·cos(θ)    Δt·sin(θ)       │
-        │ 0   0         1              0           │
-        │ 0   0         0              1           │
-        └                                          ┘
+      ┌                                                    ┐
+      │ 1   0   -v·sin(θ)·Δt   cos(θ)·Δt     0      0      │
+      │ 0   1    v·cos(θ)·Δt   sin(θ)·Δt     0      0      │
+F =   │ 0   0         1            0        -Δt     0      │
+      │ 0   0         0            1         0     -Δt     │
+      │ 0   0         0            0         1      0      │
+      │ 0   0         0            0         0      1      │
+      └                                                    ┘
 ```
 
-### Observation Model (Correction Step)
+### Observation Models (Correction Step)
 
-GPS provides position measurements:
+Each measurement reads part of the state directly:
+
+| Measurement | Value | Reads | When |
+|---|---|---|---|
+| GPS | `[E_gps, N_gps]` | `E, N` | At every fix that passes the checks below |
+| Wheel speed | `v_wheel` | `v` | Every 20 IMU samples (about 0.1 s) |
+| Zero velocity | `0` | `v` | Every 20 IMU samples while standing still |
+| Gyro at standstill | `ω` | `b_g` | Together with zero velocity |
+
+For GPS, the observation matrix is:
 
 ```
-z = [x_gps, y_gps]ᵀ
+      ┌                        ┐
+H =   │ 1   0   0   0   0   0  │
+      │ 0   1   0   0   0   0  │
+      └                        ┘
 ```
 
-**Observation Matrix:**
-
-```
-        ┌                 ┐
-H =     │ 1   0   0   0   │
-        │ 0   1   0   0   │
-        └                 ┘
-```
+The others have a single row, with a 1 in the column of `v` or `b_g`.
 
 ### EKF Algorithm
 
 #### 1. Prediction Step
 
 ```python
-# Predict state
-x̂⁻ = f(x̂, u)
-
-# Predict covariance
-P⁻ = F · P · Fᵀ + Q
+x = f(x, ω, a)              # motion model
+P = F @ P @ F.T + Q * Δt
 ```
-
-Where:
-- `Q` - Process noise covariance (models IMU uncertainty)
-- `F` - Jacobian of motion model
 
 #### 2. Correction Step (Update)
 
 ```python
-# Innovation (measurement residual)
-y = z - H · x̂⁻
-
-# Innovation covariance
-S = H · P⁻ · Hᵀ + R
-
-# Kalman Gain
-K = P⁻ · Hᵀ · S⁻¹
-
-# Update state estimate
-x̂ = x̂⁻ + K · y
-
-# Update covariance
-P = (I - K · H) · P⁻
+y = z - H @ x                                  # residual
+S = H @ P @ H.T + R                            # its covariance
+K = P @ H.T @ inv(S)                           # Kalman gain
+x = x + K @ y
+P = (I - K @ H) @ P @ (I - K @ H).T + K @ R @ K.T
 ```
 
-Where:
-- `R` - Measurement noise covariance (models GPS uncertainty)
-- `K` - Kalman gain (balances prediction vs measurement trust)
+The last line is the Joseph form of the covariance update, which keeps `P` symmetric.
 
 ---
 
-## IMU Bias Removal
+## Checking GPS Fixes
 
-IMU sensors suffer from bias drift that accumulates over time. This implementation uses **Zero Velocity Update (ZUPT)** for bias estimation:
+GPS can be wrong by a lot. At one point in this recording it comes back about 700 m from the car. A fix therefore has to pass two checks:
 
-### Algorithm
+1. **Can the car have got there?** The fix may be no further from the filter's position at the last accepted fix than the distance the wheels rolled since then, plus 10.5 m for GPS noise.
+2. **Does it fit the prediction?** `yᵀ S⁻¹ y` must be at most 13.8, the 99.9% chi-square limit for two values.
 
-1. **Detect Static Periods**: Identify when the vehicle is stationary by checking if acceleration changes are below threshold:
-   ```python
-   if |Δax| < 0.3 and |Δay| < 0.3 and |Δaz| < 0.3:
-       # Vehicle is static
-   ```
+A fix that fails either check is ignored. In this recording, 719 of 21,871 fixes are rejected.
 
-2. **Estimate Bias**: Average sensor readings during static periods:
-   ```python
-   bias = mean(sensor_readings_during_static)
-   ```
+### Recovery
 
-3. **Remove Bias**: Subtract estimated bias from all measurements:
-   ```python
-   corrected = raw_measurement - bias
-   ```
+If the filter itself is wrong, it must not reject GPS forever. The filter compares how far the rejected fixes have moved with how far its own track has moved. If the two agree to within 10.5 m while the wheels roll 100 m, the fixes are believed: the uncertainty in position is raised by the size of the residual, and the fix is accepted. If they disagree, the count starts again. This recording never needs it.
 
-### Yaw Bias Removal
-
-```python
-# Collect yaw readings during static periods
-static_yaw = []
-for i in range(len(data)):
-    if is_static(i):
-        static_yaw.append(quaternion_to_euler(orientation[i]))
-
-# Remove average bias
-yaw_bias = mean(static_yaw)
-corrected_yaw = raw_yaw - yaw_bias
-```
+With `--no-wheel-speed`, only the second check is used, and the filter trusts GPS again when more than 5 seconds have passed since the last accepted fix.
 
 ---
 
-## Low-Pass Filtering
+## Standstill and IMU Biases
 
-High-frequency noise in IMU data is filtered using a **Butterworth Low-Pass Filter**:
+IMU biases are part of the state, so the filter keeps estimating them during the drive.
 
-### Implementation
+The car counts as standing still when three things are true:
 
-```python
-from scipy.signal import butter, lfilter
+- the acceleration varies little over about one second
+- the angular velocity varies little over the same time
+- the wheel speed is zero
 
-# Design 2nd order Butterworth high-pass filter
-nyquist = 0.5 / dt  # Nyquist frequency
-cutoff = 0.001      # Cutoff frequency (Hz)
-b, a = butter(2, cutoff/nyquist, btype='high')
-
-# Apply filter
-filtered_acceleration = lfilter(b, a, raw_acceleration)
-```
-
-### Why Filter?
-
-- **Remove DC offset**: High-pass removes constant bias
-- **Reduce noise**: Smooths high-frequency sensor noise
-- **Prevent drift**: Filtered integration produces less drift
+"Little" means less than three times the 5th percentile of the whole recording, so the limit adapts to the sensor and the engine vibration. While the car stands still, the velocity is corrected to zero, and the yaw rate that the gyro still shows is its bias.
 
 ---
 
-## Velocity Integration
+## Starting Alignment
 
-Forward velocity is computed by integrating filtered accelerations:
+The filter starts at the first GPS fix, 274 s into this recording. Its starting values are:
 
-```python
-from scipy.integrate import cumulative_trapezoid
+- **Position:** the first fix.
+- **Yaw:** the IMU only gives changes in yaw. The code compares the direction of the first 100 m of the GPS track, in steps of at least 10 m, with the yaw change from the gyro, and takes the angle that lines them up.
+- **Gyro bias:** the average yaw rate while standing still before the car moves off.
+- **Accelerometer bias:** the average forward acceleration while standing still in the first 10 s of the recording.
+- **Velocity:** zero with a standard deviation of 5 m/s, because the car may already be moving.
 
-# Integrate acceleration to get velocity
-velocity = cumulative_trapezoid(filtered_accel, dx=dt, initial=0)
+---
 
-# Clamp negative velocities (vehicle moves forward)
-velocity[velocity < 0] = 0
-```
+## Timestamp Matching
+
+The sensors run at different rates, so samples are matched by time and not by row number. GPS, IMU and wheel speed use the time at which the bag received each message. Each GPS fix is applied at the first IMU sample at or after it, and wheel speed is interpolated to the IMU times.
+
+The car's own GPS arrives up to 1.1 s late, by a varying amount, so it uses the timestamp in its messages.
 
 ---
 
 ## Coordinate Transformation
 
-GPS coordinates (latitude/longitude) are converted to UTM (meters) for fusion:
+Latitude and longitude are converted to UTM meters. The zone is worked out from the first fix, which is then used as the origin:
 
 ```python
-from pyproj import Proj
-
-# UTM projection for zone 19
-proj = Proj(proj='utm', zone='19', ellps='WGS84')
-
-# Convert GPS to UTM
-utm_x, utm_y = proj(longitude, latitude)
-
-# Normalize to start position
-utm_x -= initial_x
-utm_y -= initial_y
+zone = int((longitude[0] + 180) // 6) + 1
+projection = Proj(proj="utm", zone=zone, ellps="WGS84")
+east, north = projection(longitude, latitude)
 ```
 
 ---
 
-## Noise Covariance Matrices
+## Noise Values
 
 ### Process Noise (Q)
 
-Models uncertainty in the motion model:
+`Q` is diagonal. Each value is the standard deviation that the prediction gains in one second:
 
-```python
-Q = diag([0.1², 0.1², (1°)², 1.0²])
-#        x     y    yaw    vel
-```
+| State | Standard deviation after 1 s |
+|---|---|
+| Position (`E`, `N`) | 0.1 m |
+| Yaw | 0.01 rad |
+| Velocity | 0.5 m/s |
+| Gyro bias | 0.0001 rad/s |
+| Accelerometer bias | 0.02 m/s² |
+
+The velocity value is large because road slope and vibration also show up as acceleration.
 
 ### Measurement Noise (R)
 
-Models GPS measurement uncertainty:
+| Measurement | Standard deviation |
+|---|---|
+| GPS position | 2.0 m per axis |
+| Wheel speed | 0.1 m/s and 1.5% of the speed, combined as √(0.1² + (0.015·v)²) |
+| Zero velocity | 0.05 m/s |
+| Gyro at standstill | 0.005 rad/s |
 
-```python
-R = diag([1.0², 1.0²])
-#        x     y
-```
+The wheel-speed values come from comparing wheel speed with GPS speed where GPS was most precise. The car's own GPS was not used for them.
+
+---
+
+## Limitations
+
+- **Long outages still drift.** In the 462 s outage the error grew to about 5% of the distance driven.
+- **One drive only.** All results are from a single recording, so they may not hold for other roads or cars.
+- **Wheel speed has no sign.** Reversing counts as driving forward. In this recording that only affects 12.5 m of parking at the end.
+- **The 100 m recovery distance is a judgement.** It was chosen and tried on this same drive.
+- **No exact reference.** This data can't show that the filter is better than GPS when GPS is good.
 
 ---
 
@@ -242,39 +236,75 @@ R = diag([1.0², 1.0²])
 
 ```
 ├── README.md
-├── Robotics_sensor/
-│   ├── EKF.py                    # Main EKF implementation
-│   ├── utils/
-│   │   ├── __init__.py
-│   │   └── plot.py               # Covariance ellipse plotting
-│   ├── EKF.png                   # Main trajectory plot
-│   ├── EKF_analysis_1.png        # Trajectory comparison
-│   ├── EKF_analysis_2_IMU.png    # IMU data analysis
-│   └── EKF_analysis_3_errors.png # Error analysis
+├── requirements.txt
+└── Robotics_sensor/
+    ├── EKF.py                    # The filter, data loading and plots
+    ├── utils/
+    │   ├── __init__.py
+    │   └── plot.py               # Covariance ellipse plotting
+    ├── EKF.png                   # Trajectory
+    ├── EKF_analysis_1.png        # Trajectory, position, yaw, velocity, biases
+    ├── EKF_analysis_2_IMU.png    # IMU signals
+    ├── EKF_analysis_3_errors.png # Distance to the car's own GPS
+    ├── README.md
+    └── REPORT.md                 # Technical report
 ```
+
+---
+
+## Data
+
+The recording is a ROS 1 bag named `2023-10-19-14-14-38-filtered.bag`. It is about 0.9 GB, which is too large for this repository, so it is not included. The code reads these topics:
+
+| Topic | Content |
+|---|---|
+| `/gps/fix` | GPS position |
+| `/imu/imu_uncompensated` | Acceleration and angular velocity |
+| `/vehicle/twist` | Wheel speed, not needed with `--no-wheel-speed` |
+| `/vehicle/gps/fix` | The car's own GPS, only for comparison and optional |
+
+ROS itself is not needed.
 
 ---
 
 ## Dependencies
 
+Python 3.10 or newer:
+
 ```bash
-pip install numpy pandas matplotlib scipy pyproj tqdm seaborn rosbags
+pip install -r requirements.txt
 ```
 
 ---
 
 ## Usage
 
+Run the filter and give it the path to the bag:
+
 ```bash
 cd Robotics_sensor
-python EKF.py
+python EKF.py --bag path/to/2023-10-19-14-14-38-filtered.bag
 ```
 
-The script will:
-1. Extract GPS/IMU data from ROS bag (or use existing CSVs)
-2. Process IMU data (bias removal, filtering)
-3. Run EKF fusion
-4. Generate analysis plots
+Without `--bag`, the script looks for the bag in `Robotics_sensor/`.
+
+The first run saves the sensor data as CSV files in `Robotics_sensor/csv/`. Later runs use those files and don't need the bag. To use another bag, delete that folder first.
+
+To run the version without wheel speed and keep its plots separate:
+
+```bash
+python EKF.py --no-wheel-speed --output-dir no_wheel_speed
+```
+
+| Option | Meaning |
+|---|---|
+| `--bag` | Path to the bag |
+| `--csv-dir` | Folder for the CSV files |
+| `--output-dir` | Folder for the plots; by default they replace the ones in `Robotics_sensor/` |
+| `--no-wheel-speed` | Use only GPS and IMU |
+| `--show` | Also open the plots in windows |
+
+The script prints a summary and saves four plots.
 
 ---
 

@@ -1,0 +1,6 @@
+numpy
+pandas
+matplotlib
+pyproj
+tqdm
+rosbags>=0.11
