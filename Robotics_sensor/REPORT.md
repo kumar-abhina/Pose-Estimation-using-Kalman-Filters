@@ -91,7 +91,11 @@ EKF.py
 ├── update()               Kalman update with an optional limit on the residual
 ├── run_filter()           Main loop, GPS checks and recovery
 ├── position_error()       Distance to the car's own GPS
-├── save_plots()           The four plots
+├── estimate()             Load the data, set the start and run the filter
+├── save_plots()           Trajectory, states, IMU signals and errors
+├── plot_wheel_speed()     With and without wheel speed
+├── plot_fixes()           Used and rejected GPS fixes
+├── plot_uncertainty()     The filter's own uncertainty
 └── main()                 Options, summary
 ```
 
@@ -138,7 +142,15 @@ Distance to the car's own GPS in meters:
 - Wheel speed makes the large difference in the outages.
 - With wheel speed, dead reckoning ends the long outage closer to the reference than the EKF. The reference is unreliable there, so this comparison doesn't say which one is better.
 
+### Effect of wheel speed
+
+![Effect of wheel speed](EKF_analysis_4_wheel_speed.png)
+
+The two versions only separate when GPS is missing or wrong. The largest distance between them is 18.6 km, at 1,721 s.
+
 ### Rejected fixes
+
+![GPS fixes](EKF_analysis_5_gps_fixes.png)
 
 The 719 rejected fixes fall into four stretches:
 
@@ -150,6 +162,14 @@ The 719 rejected fixes fall into four stretches:
 | 2,936 to 2,953 s | 68 | 8 to 201 m |
 
 The third stretch contains the largest jump. At 1,943.7 s GPS comes back 700 m from the filter's position and moves around for about 5 s. The filter ignores this and accepts GPS again at 1,948.5 s, when the two are 5 m apart. Without wheel speed, the filter jumps to the false position.
+
+### Uncertainty
+
+![Position uncertainty](EKF_analysis_6_uncertainty.png)
+
+In the long outage the filter's standard deviation for the position peaks at 465 m. When GPS returned it was 378 m and the filter was 151 m off, so the error was within what the filter expected.
+
+Outside that outage the filter is too confident. Two causes are likely. It treats GPS errors as independent from one fix to the next, but they drift slowly together. And it takes reversing for driving forward, which matters while parking at the end.
 
 ### Recovery
 

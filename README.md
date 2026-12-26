@@ -12,6 +12,8 @@ The data is a 51-minute recording of a real drive. GPS is missing for 22% of the
 
 ## Results
 
+![Trajectory](Robotics_sensor/EKF.png)
+
 The same recording, with and without wheel speed:
 
 | | GPS + IMU | GPS + IMU + wheel speed |
@@ -38,6 +40,21 @@ Top: raw IMU signals. Bottom: forward acceleration and yaw rate after subtractin
 ![Error Analysis](Robotics_sensor/EKF_analysis_3_errors.png)
 
 Distance to the car's own GPS over time, on a log scale. The error grows during the outages and drops again once GPS returns.
+
+### Effect of Wheel Speed
+![Effect of wheel speed](Robotics_sensor/EKF_analysis_4_wheel_speed.png)
+
+The same drive with wheel speed (red) and without it (blue). Without it, the speed climbs to 175 m/s in the long outage and the track leaves the map; the blue line continues for kilometers outside the frame. At worst the two versions are 18.6 km apart. While GPS is available, they typically differ by less than half a meter.
+
+### GPS Fixes
+![GPS fixes](Robotics_sensor/EKF_analysis_5_gps_fixes.png)
+
+The fixes that the filter used (green) and rejected (purple), and how far each one was from the prediction. The right plot shows the largest false jump: GPS comes back 700 m away, and the filter stays on the road. The single green point at 151 m is the first fix after the long outage, which the filter uses to correct its drift.
+
+### Position Uncertainty
+![Position uncertainty](Robotics_sensor/EKF_analysis_6_uncertainty.png)
+
+The filter's own estimate of its position error (blue) and the distance to the car's own GPS (red). When GPS returned after the long outage, the filter expected an error of about 378 m and was 151 m off. Outside that outage it is too confident, see [Limitations](#limitations).
 
 ---
 
@@ -228,6 +245,7 @@ The wheel-speed values come from comparing wheel speed with GPS speed where GPS 
 - **One drive only.** All results are from a single recording, so they may not hold for other roads or cars.
 - **Wheel speed has no sign.** Reversing counts as driving forward. In this recording that only affects 12.5 m of parking at the end.
 - **The 100 m recovery distance is a judgement.** It was chosen and tried on this same drive.
+- **The filter is too confident outside the long outage.** While GPS is available it typically claims an error of 0.45 m, but the car's own GPS is about 3.6 m away. Part of that is the error of the reference. After the last GPS fix it claims at most 2.6 m, while the distance grows to about 25 m.
 - **No exact reference.** This data can't show that the filter is better than GPS when GPS is good.
 
 ---
@@ -246,6 +264,9 @@ The wheel-speed values come from comparing wheel speed with GPS speed where GPS 
     ├── EKF_analysis_1.png        # Trajectory, position, yaw, velocity, biases
     ├── EKF_analysis_2_IMU.png    # IMU signals
     ├── EKF_analysis_3_errors.png # Distance to the car's own GPS
+    ├── EKF_analysis_4_wheel_speed.png  # With and without wheel speed
+    ├── EKF_analysis_5_gps_fixes.png    # Used and rejected GPS fixes
+    ├── EKF_analysis_6_uncertainty.png  # The filter's own uncertainty
     ├── README.md
     └── REPORT.md                 # Technical report
 ```
@@ -304,7 +325,7 @@ python EKF.py --no-wheel-speed --output-dir no_wheel_speed
 | `--no-wheel-speed` | Use only GPS and IMU |
 | `--show` | Also open the plots in windows |
 
-The script prints a summary and saves four plots.
+The script prints a summary and saves seven plots. With wheel speed, it also runs the filter once without it for the comparison plot. With `--no-wheel-speed`, that plot is left out.
 
 ---
 
