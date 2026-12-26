@@ -283,6 +283,7 @@ def run_filter(data, yaw_rate, accel, static, x0, P0, use_gps=True):
     """Run the filter over the IMU samples.
 
     With use_gps=False this is dead reckoning from the same starting state.
+    Returns the states, the last covariance, and details for the summary and plots.
 
     With wheel speed, a fix must be within the distance rolled since the filter
     last accepted one. GPS can drift by tens of metres while it reports a good fix,
@@ -306,7 +307,11 @@ def run_filter(data, yaw_rate, accel, static, x0, P0, use_gps=True):
     last = max(k - 1, 0)  # last accepted fix
     run = None  # first of the rejected fixes that move like the vehicle
     track = gps.copy()  # filter position at each fix
-    rejected = resets = 0
+    accepted_fixes = np.zeros(len(gps_t), dtype=bool)
+    distance = np.full(len(gps_t), np.nan)  # from the prediction to each fix
+    spread = np.empty(len(imu_t))  # standard deviation of the position
+    spread[0] = np.sqrt(P[E, E] + P[N, N])
+    resets = 0
 
     label = "EKF" if use_gps else "Dead reckoning"
     for i in tqdm.tqdm(range(1, len(imu_t)), desc=label):
@@ -332,6 +337,7 @@ def run_filter(data, yaw_rate, accel, static, x0, P0, use_gps=True):
         while use_gps and k < len(gps_t) and gps_t[k] <= imu_t[i]:
             residual = gps[k] - x[[E, N]]
             track[k] = x[[E, N]]
+            distance[k] = np.hypot(*residual)
             accepted = False
             if wheel is None or (
                 np.hypot(*(gps[k] - track[last])) <= rolled[k] - rolled[last] + slack
@@ -353,11 +359,50 @@ def run_filter(data, yaw_rate, accel, static, x0, P0, use_gps=True):
             if accepted:
                 last, run = k, None
                 track[k] = x[[E, N]]
-            else:
-                rejected += 1
+            accepted_fixes[k] = accepted
             k += 1
         history[i] = x
-    return history, P, {"rejected": rejected, "resets": resets}
+        spread[i] = np.sqrt(P[E, E] + P[N, N])
+    checked = ~np.isnan(distance)
+    return history, P, {
+        "accepted": checked & accepted_fixes,
+        "rejected": checked & ~accepted_fixes,
+        "resets": resets,
+        "distance": distance,
+        "spread": spread,
+    }
+
+
+def estimate(csv_dir, use_wheels):
+    """Load the data and run the EKF and dead reckoning on it."""
+    data = load_data(csv_dir, use_wheels)
+
+    # Gravity shows which way the IMU's z axis points. Yaw is counterclockwise
+    # seen from above, so the rate changes sign when z points down.
+    up = np.sign(np.median(data["accel"][:, 2]))
+    yaw_rate = up * data["gyro"][:, 2]
+    accel = data["accel"][:, 0]
+    static = detect_static(data["accel"], data["gyro"])
+    if use_wheels:
+        static &= data["wheel"] == 0
+    gyro_bias, yaw = initial_alignment(
+        data["imu_t"], yaw_rate, static, data["gps_t"], data["gps"]
+    )
+    start = static & (data["imu_t"] < 10.0)
+    accel_bias = np.mean(accel[start]) if start.sum() > 100 else 0.0
+    x0 = np.array([*data["gps"][0], yaw, 0.0, gyro_bias, accel_bias])
+    # The vehicle may already be moving at the first fix, so its speed is unknown.
+    P0 = np.diag([GPS_STD, GPS_STD, np.deg2rad(10), 5.0, 0.01, 0.3]) ** 2
+
+    # The position is unknown before the first fix, so the filter starts there.
+    begin = int(np.searchsorted(data["imu_t"], data["gps_t"][0]))
+    for name in ("imu_t", "accel", "gyro") + ("wheel",) * use_wheels:
+        data[name] = data[name][begin:]
+    yaw_rate, accel, static = yaw_rate[begin:], accel[begin:], static[begin:]
+
+    ekf, P, details = run_filter(data, yaw_rate, accel, static, x0, P0)
+    dead, _, _ = run_filter(data, yaw_rate, accel, static, x0, P0, use_gps=False)
+    return data, yaw_rate, accel, static, ekf, P, details, dead
 
 
 # ---------------------------------------------------------------- results
@@ -489,6 +534,80 @@ def save_plots(out, data, yaw_rate, accel, static, ekf, P, dead, errors, outage)
     fig.savefig(out / "EKF_analysis_3_errors.png", dpi=150)
 
 
+def plot_wheel_speed(out, data, ekf, without, outage):
+    """Compare the filter with and without wheel speed."""
+    t, s = data["imu_t"], slice(None, None, 20)
+    fig, axes = plt.subplots(1, 3, figsize=(18, 5.5))
+    known = np.vstack([data["gps"], ekf[:, :2]])
+    low, high = known.min(axis=0) - 300, known.max(axis=0) + 300
+    axes[0].plot(*data["gps"].T, ".g", ms=2, label="GPS fixes")
+    for axis, j, k in ((axes[0], E, N), (axes[1], None, V)):
+        for states, style, label in (
+            (without, "-b", "Without wheel speed"),
+            (ekf, "-r", "With wheel speed"),
+        ):
+            x = t[s] if j is None else states[s, j]
+            axis.plot(x, states[s, k], style, lw=1, label=label)
+    axes[0].set_aspect("equal")
+    axes[0].set(xlim=(low[0], high[0]), ylim=(low[1], high[1]))
+    finish(axes[0], "Trajectory", "East [m]", "North [m]")
+    shade(axes[1], t[s], outage[s])
+    finish(axes[1], "Forward velocity", "Time [s]", "Velocity [m/s]")
+    shade(axes[2], t[s], outage[s])
+    apart = np.linalg.norm(ekf[:, :2] - without[:, :2], axis=1)
+    axes[2].plot(t[s], apart[s], "-k", lw=1, label="Distance between the two")
+    axes[2].set_yscale("symlog", linthresh=1)
+    finish(axes[2], "Effect on the position", "Time [s]", "Distance [m], log scale")
+    fig.tight_layout()
+    fig.savefig(out / "EKF_analysis_4_wheel_speed.png", dpi=150)
+
+
+def plot_fixes(out, data, ekf, details):
+    """Show which GPS fixes were used and how far they were from the prediction."""
+    t, gps_t, gps = data["imu_t"], data["gps_t"], data["gps"]
+    kinds = (("accepted", ".g", "Used"), ("rejected", ".m", "Rejected"))
+    fig, axes = plt.subplots(1, 3, figsize=(18, 5.5))
+    axes[0].plot(ekf[::20, E], ekf[::20, N], "-r", lw=0.8, label="EKF")
+    for name, style, label in kinds:
+        mask = details[name]
+        axes[0].plot(*gps[mask].T, style, ms=3, label=label)
+        axes[1].plot(gps_t[mask], details["distance"][mask], style, ms=3, label=label)
+    axes[0].set_aspect("equal", adjustable="datalim")
+    finish(axes[0], "GPS fixes", "East [m]", "North [m]")
+    axes[1].set_yscale("log")
+    finish(axes[1], "Fix to prediction", "Time [s]", "Distance [m], log scale")
+
+    # Close-up of 40 s around the rejected fix that is furthest away.
+    if details["rejected"].any():
+        worst = np.argmax(np.where(details["rejected"], details["distance"], -1))
+        near = np.abs(t - gps_t[worst]) < 20
+        axes[2].plot(ekf[near, E], ekf[near, N], "-r", lw=1.5, label="EKF")
+        for name, style, label in kinds:
+            mask = details[name] & (np.abs(gps_t - gps_t[worst]) < 20)
+            axes[2].plot(*gps[mask].T, style, ms=5, label=label)
+        title = f"Largest false jump, 40 s around {gps_t[worst]:.0f} s"
+        axes[2].set_aspect("equal", adjustable="datalim")
+        finish(axes[2], title, "East [m]", "North [m]")
+    else:
+        axes[2].set_axis_off()
+    fig.tight_layout()
+    fig.savefig(out / "EKF_analysis_5_gps_fixes.png", dpi=150)
+
+
+def plot_uncertainty(out, t, spread, errors, outage):
+    """Show the filter's own position uncertainty next to the measured error."""
+    s = slice(None, None, 20)
+    fig, axis = plt.subplots(figsize=(12, 5.5))
+    shade(axis, t[s], outage[s])
+    axis.plot(t[s], spread[s], "-b", lw=1.2, label="Filter's standard deviation")
+    if errors is not None:
+        axis.plot(t[s], errors[1][s], "-r", lw=0.8, label="Distance to reference")
+    axis.set_yscale("log")
+    finish(axis, "Position uncertainty", "Time [s]", "Position [m], log scale")
+    fig.tight_layout()
+    fig.savefig(out / "EKF_analysis_6_uncertainty.png", dpi=150)
+
+
 def main():
     base_dir = pathlib.Path(__file__).resolve().parent
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -508,33 +627,9 @@ def main():
         if not args.bag.exists():
             parser.error(f"CSV files missing in {args.csv_dir}, no bag at {args.bag}")
         extract_bag_to_csv(args.bag, args.csv_dir)
-    data = load_data(args.csv_dir, use_wheels)
-
-    # Gravity shows which way the IMU's z axis points. Yaw is counterclockwise
-    # seen from above, so the rate changes sign when z points down.
-    up = np.sign(np.median(data["accel"][:, 2]))
-    yaw_rate = up * data["gyro"][:, 2]
-    accel = data["accel"][:, 0]
-    static = detect_static(data["accel"], data["gyro"])
-    if use_wheels:
-        static &= data["wheel"] == 0
-    gyro_bias, yaw = initial_alignment(
-        data["imu_t"], yaw_rate, static, data["gps_t"], data["gps"]
+    data, yaw_rate, accel, static, ekf, P, details, dead = estimate(
+        args.csv_dir, use_wheels
     )
-    start = static & (data["imu_t"] < 10.0)
-    accel_bias = np.mean(accel[start]) if start.sum() > 100 else 0.0
-    x0 = np.array([*data["gps"][0], yaw, 0.0, gyro_bias, accel_bias])
-    # The vehicle may already be moving at the first fix, so its speed is unknown.
-    P0 = np.diag([GPS_STD, GPS_STD, np.deg2rad(10), 5.0, 0.01, 0.3]) ** 2
-
-    # The position is unknown before the first fix, so the filter starts there.
-    begin = int(np.searchsorted(data["imu_t"], data["gps_t"][0]))
-    for name in ("imu_t", "accel", "gyro") + ("wheel",) * use_wheels:
-        data[name] = data[name][begin:]
-    yaw_rate, accel, static = yaw_rate[begin:], accel[begin:], static[begin:]
-
-    ekf, P, stats = run_filter(data, yaw_rate, accel, static, x0, P0)
-    dead, _, _ = run_filter(data, yaw_rate, accel, static, x0, P0, use_gps=False)
 
     t, gps_t = data["imu_t"], data["gps_t"]
     outage = in_outage(t, gps_t)
@@ -542,10 +637,11 @@ def main():
     print(f"First GPS fix: {t[0]:.0f} s after the recording starts")
     print(f"Duration: {t[-1] - t[0]:.0f} s")
     print(f"Samples: {len(t)} IMU, {len(gps_t)} GPS")
-    print(f"Starting yaw: {np.rad2deg(yaw):.1f} deg")
+    print(f"Starting yaw: {np.rad2deg(ekf[0, YAW]):.1f} deg")
     print(f"Standing still: {100 * static.mean():.0f}% of the drive")
     print(f"GPS outages: {100 * outage.mean():.0f}% of the drive")
-    print(f"GPS fixes rejected: {stats['rejected']}, filter resets: {stats['resets']}")
+    print(f"GPS fixes rejected: {details['rejected'].sum()}", end=", ")
+    print(f"filter resets: {details['resets']}")
     print(f"EKF speed range: {ekf[:, V].min():.1f} to {ekf[:, V].max():.1f} m/s")
 
     errors = None
@@ -567,6 +663,12 @@ def main():
     save_plots(
         args.output_dir, data, yaw_rate, accel, static, ekf, P, dead, errors, outage
     )
+    plot_fixes(args.output_dir, data, ekf, details)
+    plot_uncertainty(args.output_dir, t, details["spread"], errors, outage)
+    if use_wheels:
+        print("\nRunning again without wheel speed, for the comparison plot")
+        without = estimate(args.csv_dir, False)[4]
+        plot_wheel_speed(args.output_dir, data, ekf, without, outage)
     print(f"\nPlots saved in {args.output_dir}")
     if args.show:
         plt.show()
